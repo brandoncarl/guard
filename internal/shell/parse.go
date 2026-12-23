@@ -2,6 +2,7 @@ package shell
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ type EnvVar struct {
 
 // Redirect is a shell output redirection operator and its target token.
 type Redirect struct {
-	Op     string // ">", ">|", ">>", "&>", "&>>", etc. (normalized without fd prefix)
+	Op     string // ">", ">|", ">>", ">&", "&>", "&>>", etc. (without fd prefix)
 	Target string
 	Append bool
 }
@@ -51,6 +52,7 @@ func parse(src string, depth int) []Command {
 	var hasCmd bool
 	var substs []string
 	var pending []pendingHeredoc
+	groups := parens{src: src}
 	expectRedirTarget := ""
 	expectRedirAppend := false
 	expectHeredocDelim := false
@@ -114,6 +116,29 @@ func parse(src string, depth int) []Command {
 
 	n := len(src)
 	i := 0
+
+	// readRedirect reads an output operator that began at start and whose first '>' is at i: >, >>,
+	// >&, &>, >| and zsh's >!, or a mix such as >>&.
+	readRedirect := func(start int) {
+		i++
+		expectRedirAppend = i < n && src[i] == '>'
+		if expectRedirAppend {
+			i++
+		}
+		for i < n && (src[i] == '&' || src[i] == '|' || src[i] == '!') {
+			i++
+		}
+		expectRedirTarget = src[start:i]
+		if expectRedirTarget == ">&" {
+			// ">&-" closes the descriptor and is complete: what follows it is a new word.
+			rest := strings.TrimLeft(src[i:], " \t")
+			if strings.HasPrefix(rest, "-") {
+				i = n - len(rest) + 1
+				expectRedirTarget = ""
+			}
+		}
+	}
+
 	for i < n {
 		c := src[i]
 
@@ -152,7 +177,7 @@ func parse(src string, depth int) []Command {
 					}
 				}
 				if ch == '$' && i+1 < n && src[i+1] == '(' && depth < maxSubstDepth {
-					inner, end := scanDollarParen(src, i)
+					inner, end := groups.scanDollarParen(i)
 					if end > i {
 						substs = append(substs, inner)
 						word.WriteString(src[i:end])
@@ -230,7 +255,7 @@ func parse(src string, depth int) []Command {
 		// Command substitution $(...)
 		if c == '$' && i+1 < n && src[i+1] == '(' {
 			if depth < maxSubstDepth {
-				inner, end := scanDollarParen(src, i)
+				inner, end := groups.scanDollarParen(i)
 				if end > i {
 					hasWord = true
 					substs = append(substs, inner)
@@ -297,30 +322,7 @@ func parse(src string, depth int) []Command {
 			} else {
 				flushWord()
 			}
-			if i+1 < n && src[i+1] == '&' {
-				// FD duplication like 2>&1, >&2, >&-: ignore as output truncation.
-				i += 2
-				// Consume following digits or '-'
-				for i < n && (src[i] == '-' || (src[i] >= '0' && src[i] <= '9')) {
-					i++
-				}
-				continue
-			}
-			if i+1 < n && src[i+1] == '>' {
-				i += 2
-				expectRedirTarget = ">>"
-				expectRedirAppend = true
-				continue
-			}
-			if i+1 < n && src[i+1] == '|' {
-				i += 2
-				expectRedirTarget = ">|"
-				expectRedirAppend = false
-				continue
-			}
-			i++
-			expectRedirTarget = ">"
-			expectRedirAppend = false
+			readRedirect(i)
 			continue
 		}
 
@@ -328,15 +330,8 @@ func parse(src string, depth int) []Command {
 		if c == '&' {
 			flushWord()
 			if i+1 < n && src[i+1] == '>' {
-				if i+2 < n && src[i+2] == '>' {
-					i += 3
-					expectRedirTarget = "&>>"
-					expectRedirAppend = true
-					continue
-				}
-				i += 2
-				expectRedirTarget = "&>"
-				expectRedirAppend = false
+				i++
+				readRedirect(i - 1)
 				continue
 			}
 			flushCmd()
@@ -377,7 +372,7 @@ func parse(src string, depth int) []Command {
 	}
 	flushCmd()
 
-	// Filter out input-only redirects ("<" and "<<<") so callers only see output redirects.
+	// Filter out input redirects and fd copies such as 2>&1 so callers only see files written to.
 	for idx := range cmds {
 		cmds[idx] = normalizeCommand(cmds[idx])
 	}
@@ -391,159 +386,153 @@ func parse(src string, depth int) []Command {
 }
 
 func normalizeCommand(cmd Command) Command {
-	if len(cmd.Redirects) > 0 {
-		out := cmd.Redirects[:0]
-		for _, r := range cmd.Redirects {
-			if r.Op == "<" || r.Op == "<<<" {
-				continue
-			}
-			out = append(out, r)
-		}
-		cmd.Redirects = out
-	}
+	cmd.Redirects = slices.DeleteFunc(cmd.Redirects, func(r Redirect) bool {
+		return r.Op == "<" || r.Op == "<<<" || (r.Op == ">&" && isFD(r.Target))
+	})
 
 	// Strip transparent wrapper prefixes (command, builtin, nohup, time, nice, exec, sudo, env).
 	for len(cmd.Argv) > 0 {
-		base := filepath.Base(cmd.Argv[0])
-		switch base {
+		args := cmd.Argv[1:]
+		switch filepath.Base(cmd.Argv[0]) {
 		case "builtin", "nohup":
-			cmd.Argv = cmd.Argv[1:]
+			args = args[SkipFlags(args, ""):]
 		case "time":
-			idx := 1
-			for idx < len(cmd.Argv) && (cmd.Argv[idx] == "-p" || cmd.Argv[idx] == "--") {
-				stop := cmd.Argv[idx] == "--"
-				idx++
-				if stop {
-					break
-				}
-			}
-			cmd.Argv = cmd.Argv[idx:]
-		case "command":
-			idx := 1
-			queryOnly := false
-			for idx < len(cmd.Argv) {
-				a := cmd.Argv[idx]
-				if a == "--" {
-					idx++
-					break
-				}
-				if a == "-v" || a == "-V" {
-					queryOnly = true
-					break
-				}
-				if a == "-p" {
-					idx++
-					continue
-				}
-				break
-			}
-			if queryOnly {
-				return cmd
-			}
-			cmd.Argv = cmd.Argv[idx:]
+			args = args[SkipFlags(args, "fo", "--format", "--output"):]
 		case "nice":
-			idx := 1
-			for idx < len(cmd.Argv) {
-				a := cmd.Argv[idx]
-				if a == "--" {
-					idx++
-					break
-				}
-				if a == "-n" && idx+1 < len(cmd.Argv) {
-					idx += 2
-					continue
-				}
-				if strings.HasPrefix(a, "-n") || strings.HasPrefix(a, "--adjustment=") {
-					idx++
-					continue
-				}
-				break
-			}
-			cmd.Argv = cmd.Argv[idx:]
+			args = args[SkipFlags(args, "n", "--adjustment"):]
 		case "exec":
-			idx := 1
-			for idx < len(cmd.Argv) {
-				a := cmd.Argv[idx]
-				if a == "--" {
-					idx++
-					break
-				}
-				if a == "-c" || a == "-l" {
-					idx++
-					continue
-				}
-				if a == "-a" && idx+1 < len(cmd.Argv) {
-					idx += 2
-					continue
-				}
-				break
+			args = args[SkipFlags(args, "a"):]
+		case "command":
+			flags := args[:SkipFlags(args, "")]
+			if slices.ContainsFunc(flags, func(f string) bool { return strings.ContainsAny(f, "vV") }) {
+				return cmd // command -v only looks the name up
 			}
-			cmd.Argv = cmd.Argv[idx:]
+			args = args[len(flags):]
 		case "sudo":
-			idx := 1
-			for idx < len(cmd.Argv) {
-				a := cmd.Argv[idx]
-				if a == "--" {
-					idx++
-					break
-				}
-				if name, val, ok := splitEnvAssign(a); ok {
-					cmd.Envs = append(cmd.Envs, EnvVar{Name: name, Value: val})
-					idx++
-					continue
-				}
-				if strings.HasPrefix(a, "-") && len(a) > 1 {
-					switch a {
-					case "-u", "-g", "-C", "-D", "-R", "-T", "-p", "-h", "-U", "--user", "--group", "--prompt", "--chdir", "--chroot":
-						idx += 2
-						continue
-					}
-					idx++
-					continue
-				}
-				break
-			}
-			cmd.Argv = cmd.Argv[idx:]
+			args = cmd.takeVars(args, "aCcDghpRrTtUu", "--auth-type", "--chdir", "--chroot", "--close-from",
+				"--command-timeout", "--group", "--host", "--login-class", "--other-user", "--prompt", "--role",
+				"--type", "--user")
 		case "env":
-			idx := 1
-			for idx < len(cmd.Argv) {
-				a := cmd.Argv[idx]
-				if a == "--" {
-					idx++
-					break
-				}
+			args = cmd.takeVars(args, "aCPSu", "--argv0", "--chdir", "--split-string", "--unset")
+		case "export":
+			for _, a := range args {
 				if name, val, ok := splitEnvAssign(a); ok {
 					cmd.Envs = append(cmd.Envs, EnvVar{Name: name, Value: val})
-					idx++
-					continue
-				}
-				if strings.HasPrefix(a, "-") && len(a) > 1 {
-					switch a {
-					case "-u", "-C", "-S", "--unset", "--chdir", "--split-string":
-						idx += 2
-						continue
-					}
-					idx++
-					continue
-				}
-				break
-			}
-			cmd.Argv = cmd.Argv[idx:]
-		default:
-			if base == "export" {
-				for _, a := range cmd.Argv[1:] {
-					if strings.HasPrefix(a, "-") {
-						continue
-					}
-					if name, val, ok := splitEnvAssign(a); ok {
-						cmd.Envs = append(cmd.Envs, EnvVar{Name: name, Value: val})
-					}
 				}
 			}
 			return cmd
+		default:
+			return cmd
 		}
+		cmd.Argv = args
 	}
 	return cmd
+}
+
+// takeVars strips the flags and NAME=value words that sudo and env accept before a command. It adds
+// the variables to cmd.Envs, and splits the string given to env -S into words.
+func (cmd *Command) takeVars(args []string, short string, long ...string) []string {
+	for len(args) > 0 {
+		if name, val, ok := splitEnvAssign(args[0]); ok {
+			cmd.Envs = append(cmd.Envs, EnvVar{Name: name, Value: val})
+			args = args[1:]
+			continue
+		}
+		if args[0] == "-" || args[0] == "--" { // "env -" means "env -i"
+			args = args[1:]
+			continue
+		}
+		if args[0] == "" || args[0][0] != '-' {
+			break
+		}
+		name, value, n := readFlag(args, short, long)
+		if name != "-S" && name != "--split-string" {
+			args = args[n:]
+			continue
+		}
+		words := splitWords(value)
+		if len(words) > n {
+			args = append(words, args[n:]...)
+			continue
+		}
+		args = args[n-len(words):] // the words fit where the flag was
+		copy(args, words)
+	}
+	return args
+}
+
+// SkipFlags returns how many of args come before the first operand: flags, their values and "--".
+// short holds the one-letter flags that take a value, long the word ones.
+func SkipFlags(args []string, short string, long ...string) int {
+	i := 0
+	for i < len(args) && len(args[i]) > 1 && args[i][0] == '-' {
+		if args[i] == "--" {
+			return i + 1
+		}
+		_, _, n := readFlag(args[i:], short, long)
+		i += n
+	}
+	return i
+}
+
+// readFlag reads the flag at args[0] and returns how many of args it takes up. For a flag that takes
+// a value it also returns the flag's name, and the value if there is one.
+func readFlag(args []string, short string, long []string) (name, value string, n int) {
+	name, value, joined := strings.Cut(args[0], "=")
+	if strings.HasPrefix(name, "--") {
+		if joined || !slices.Contains(long, name) {
+			return name, value, 1
+		}
+	} else {
+		// One-letter flags can share a word: in -nuroot, u takes "root".
+		at := strings.IndexAny(args[0], short)
+		if at < 0 {
+			return "", "", 1
+		}
+		name, value = "-"+args[0][at:at+1], args[0][at+1:]
+		if value != "" {
+			return name, value, 1
+		}
+	}
+	if len(args) == 1 {
+		return name, "", 1
+	}
+	return name, args[1], 2
+}
+
+// splitWords splits s on white space as env -S does, honoring quotes and backslashes.
+func splitWords(s string) []string {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\' && i+1 < len(s):
+			i++
+			word.WriteByte(s[i])
+			inWord = true
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+			inWord = true
+		case quote == 0 && strings.IndexByte(" \t\n\v\f\r", c) >= 0:
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+				inWord = false
+			}
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words
 }
 
 func readHeredoc(src string, start int, delim string, stripTabs bool) (string, int) {
@@ -577,55 +566,78 @@ func readHeredoc(src string, start int, delim string, stripTabs bool) (string, i
 	return body.String(), n
 }
 
-func scanDollarParen(src string, start int) (string, int) {
+// parens finds where each "(" closes. It remembers every group it passes, so a script full of
+// unclosed "$(" is still read in linear time.
+type parens struct {
+	src    string
+	closed map[int]int // index of "(" to index of its ")", or -1 if it never closes
+}
+
+func (p *parens) scanDollarParen(start int) (string, int) {
 	// Skip arithmetic expansion $(( ... ))
-	if start+2 < len(src) && src[start+2] == '(' {
+	if start+2 < len(p.src) && p.src[start+2] == '(' {
 		return "", start
 	}
-	n := len(src)
-	depth := 1
-	i := start + 2
-	for i < n && depth > 0 {
-		ch := src[i]
-		if ch == '\'' {
+	end := p.find(start + 1)
+	if end < 0 {
+		return "", start
+	}
+	return p.src[start+2 : end], end + 1
+}
+
+// find returns the index of the ")" that closes the "(" at open, or -1.
+func (p *parens) find(open int) int {
+	if end, ok := p.closed[open]; ok {
+		return end
+	}
+	if p.closed == nil {
+		p.closed = map[int]int{}
+	}
+	src, n := p.src, len(p.src)
+	stack := []int{open}
+	i := open + 1
+scan:
+	for i < n {
+		switch src[i] {
+		case '\'':
 			i++
 			for i < n && src[i] != '\'' {
 				i++
 			}
-			if i < n {
-				i++
-			}
-			continue
-		}
-		if ch == '"' {
+		case '"':
 			i++
 			for i < n && src[i] != '"' {
-				if src[i] == '\\' && i+1 < n {
-					i += 2
-					continue
+				if src[i] == '\\' {
+					i++
 				}
 				i++
 			}
-			if i < n {
-				i++
+		case '\\':
+			i++
+		case '(':
+			end, known := p.closed[i]
+			if known && end < 0 {
+				break scan // it never closes, so nothing around it does
 			}
-			continue
-		}
-		if ch == '\\' && i+1 < n {
-			i += 2
-			continue
-		}
-		if ch == '(' {
-			depth++
-		} else if ch == ')' {
-			depth--
-			if depth == 0 {
-				return src[start+2 : i], i + 1
+			if known {
+				i = end
+			} else {
+				stack = append(stack, i)
+			}
+		case ')':
+			last := len(stack) - 1
+			p.closed[stack[last]] = i
+			stack = stack[:last]
+			if last == 0 {
+				return i
 			}
 		}
 		i++
 	}
-	return "", start
+	for _, at := range stack {
+		p.closed[at] = -1
+	}
+	return -1
 }
 
 func scanBacktick(src string, start int) (string, int) {
@@ -669,6 +681,11 @@ func splitEnvAssign(tok string) (string, string, bool) {
 		}
 	}
 	return name, tok[eq+1:], true
+}
+
+// isFD reports whether the target of >& is a file descriptor to copy (2) or move (2-).
+func isFD(target string) bool {
+	return isAllDigits(strings.TrimSuffix(target, "-"))
 }
 
 func isAllDigits(s string) bool {

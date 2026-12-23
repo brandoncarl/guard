@@ -65,16 +65,23 @@ func printUsage(w io.Writer) {
 }
 
 func runHook(stdin io.Reader, stdout, stderr io.Writer) int {
-	data, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes))
+	data, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
 	if err != nil {
 		fmt.Fprintf(stderr, "fleet-guard: read stdin: %v\n", err)
 		return 0
+	}
+	if len(data) > maxStdinBytes {
+		return denyHook(stdout, stderr, "protocol.size", "the hook payload is too large to check.")
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return 0
 	}
 	var in hookInput
 	if err := json.Unmarshal(data, &in); err != nil {
+		// Valid JSON that Go won't read can hold a command nobody checked.
+		if strings.Contains(err.Error(), "exceeded max depth") {
+			return denyHook(stdout, stderr, "protocol.nesting", "the hook payload is nested too deeply to check.")
+		}
 		// Never break a harness on malformed input.
 		fmt.Fprintf(stderr, "fleet-guard: invalid hook JSON: %v\n", err)
 		return 0
@@ -97,7 +104,12 @@ func runHook(stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	reason := fmt.Sprintf("Blocked by fleet-guard [%s]: %s", d.Rule, d.Reason)
+	return denyHook(stdout, stderr, d.Rule, d.Reason)
+}
+
+// denyHook tells the harness, and whoever reads stderr, why the call is blocked.
+func denyHook(stdout, stderr io.Writer, rule, why string) int {
+	reason := fmt.Sprintf("Blocked by fleet-guard [%s]: %s", rule, why)
 	payload := map[string]any{
 		"hookSpecificOutput": map[string]string{
 			"hookEventName":            "PreToolUse",
@@ -246,10 +258,6 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		Harnesses:  targets,
 		ReplaceDCG: *replaceDCG,
 	})
-	if err != nil {
-		fmt.Fprintf(stderr, "fleet-guard install: %v\n", err)
-		return 1
-	}
 	for _, r := range results {
 		status := "ok"
 		if r.Changed {
@@ -259,6 +267,10 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 		for _, rem := range r.Removed {
 			fmt.Fprintf(stdout, "%-12s removed  %s\n", r.Harness, rem)
 		}
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "fleet-guard install: %v\n", err)
+		return 1
 	}
 	return 0
 }

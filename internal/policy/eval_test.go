@@ -181,3 +181,31 @@ func buildPythonHeredoc(minBytes int) string {
 	b.WriteString("EOF\npython3 -I $S/script.py\n")
 	return b.String()
 }
+
+func TestGapsFoundInV010(t *testing.T) {
+	for command, rule := range map[string]string{
+		"ls | xargs -n 1 rm -rf":         "fs.xargs-rm",
+		"ls | xargs -I {} rm -rf {}":     "fs.xargs-rm",
+		"ls | xargs --max-args 1 rm -r":  "fs.xargs-rm",
+		"ls | xargs -0rn1 -- rm -rf":     "fs.xargs-rm",
+		`env -S "rm -rf src"`:            "fs.rm-recursive",
+		"env - rm -rf src":               "fs.rm-recursive",
+		"sudo -nu root rm -rf src":       "fs.rm-recursive",
+		"time -l git reset --hard":       "git.reset-hard",
+		"echo x >& ~/.zshrc":             "fs.sensitive-redirect",
+		"echo x >>& ~/.ssh/config":       "fs.sensitive-redirect",
+		`env -S "LEFTHOOK=0 git commit"`: "bypass.lefthook",
+		">&-LEFTHOOK=0 git commit":       "bypass.lefthook",
+	} {
+		if d := Evaluate(command); d.Allow || d.Rule != rule {
+			t.Errorf("%s: want %s, got %+v", command, rule, d)
+		}
+	}
+	for _, command := range []string{
+		"ls | xargs -n 1 rm", "ls | xargs -n 1 echo rm -rf", "sudo -u root ls", "make 2>&1 | tee out.txt", "echo x >&2", "sudo -u",
+	} {
+		if d := Evaluate(command); !d.Allow {
+			t.Errorf("%s: want allow, got %+v", command, d)
+		}
+	}
+}

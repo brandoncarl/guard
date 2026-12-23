@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/brandoncarl/guard/internal/shell"
@@ -234,32 +235,10 @@ func checkFind(args []string) Decision {
 }
 
 func checkXargs(args []string) Decision {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			if i+1 < len(args) {
-				i++
-				if filepath.Base(args[i]) == "rm" {
-					for j := i + 1; j < len(args); j++ {
-						if hasRecursiveFlag(args[j]) {
-							return deny("fs.xargs-rm", "xargs rm recursive is blocked.")
-						}
-					}
-				}
-			}
-			break
-		}
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		if filepath.Base(a) == "rm" {
-			for j := i + 1; j < len(args); j++ {
-				if hasRecursiveFlag(args[j]) {
-					return deny("fs.xargs-rm", "xargs rm recursive is blocked.")
-				}
-			}
-		}
-		break
+	args = args[shell.SkipFlags(args, "adEIJLnPRSs", "--arg-file", "--delimiter", "--max-args",
+		"--max-chars", "--max-procs", "--process-slot-var"):]
+	if len(args) > 0 && filepath.Base(args[0]) == "rm" && slices.ContainsFunc(args[1:], hasRecursiveFlag) {
+		return deny("fs.xargs-rm", "xargs rm recursive is blocked.")
 	}
 	return allow()
 }

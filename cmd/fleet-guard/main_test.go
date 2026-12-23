@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -67,5 +69,40 @@ func TestSubcommandTestJSON(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"decision":"deny"`) || !strings.Contains(out.String(), `"git.push-force"`) {
 		t.Fatalf("unexpected deny json: %q", out.String())
+	}
+}
+
+func TestHookDeniesPayloadsItCannotRead(t *testing.T) {
+	deep := strings.Repeat("[", 10_001) + strings.Repeat("]", 10_001)
+	for rule, payload := range map[string]string{
+		"protocol.nesting": `{"tool_input":{"command":"git stash drop","x":` + deep + `}}`,
+		"protocol.size":    `{"tool_input":{"command":"git stash drop #` + strings.Repeat("x", maxStdinBytes) + `"}}`,
+	} {
+		var out, errBuf bytes.Buffer
+		if code := run(nil, strings.NewReader(payload), &out, &errBuf); code != 0 {
+			t.Errorf("%s: expected exit 0, got %d", rule, code)
+		}
+		if !strings.Contains(out.String(), `"permissionDecision":"deny"`) || !strings.Contains(out.String(), rule) {
+			t.Errorf("%s: expected a denial, got %q", rule, out.String())
+		}
+	}
+	var out, errBuf bytes.Buffer
+	if run(nil, strings.NewReader(`{"tool_input":`), &out, &errBuf); out.Len() != 0 {
+		t.Errorf("malformed input must stay allowed, got %q", out.String())
+	}
+}
+
+func TestInstallReportsWhatChangedBeforeAnError(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "hooks.json"), []byte("{bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := run([]string{"install", "--claude", "--codex", "--home", home, "--bin", "/x/fleet-guard"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "claude") || !strings.Contains(errBuf.String(), "invalid JSON") {
+		t.Fatalf("code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }

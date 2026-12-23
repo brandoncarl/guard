@@ -3,6 +3,7 @@ package shell
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseBasicAndWrappers(t *testing.T) {
@@ -104,5 +105,74 @@ func TestParseLargeHeredoc(t *testing.T) {
 	cmds := Parse(b.String())
 	if len(cmds) != 1 || cmds[0].Argv[0] != "python3" || len(cmds[0].Heredocs) != 1 {
 		t.Fatalf("unexpected parse result: len=%d", len(cmds))
+	}
+}
+
+func TestWrapperFlagsThatTakeValues(t *testing.T) {
+	for _, script := range []string{
+		"sudo -u root git status", "sudo -nu root git status", "sudo -uroot git status", "sudo --user root -n A=1 git status",
+		"sudo --user=root -- git status", "env -u HOME -i git status", "env - A=1 git status", "env -- A=1 git status",
+		"env -P /bin git status", "time -l git status", "/usr/bin/time -o out -p git status", "nice -10 git status",
+		"nice --adjustment 5 git status", "exec -cl -a name git status", "command -p git status", "nohup -- git status",
+		`env -S "git status"`, `env -iS "A=1 git" status`, `env -S'-u HOME git' status`, `env --split-string="git 'status'"`,
+		"env -S env -S git status", "sudo env nice -n 5 git status",
+	} {
+		cmds := Parse(script)
+		if len(cmds) != 1 || strings.Join(cmds[0].Argv, "|") != "git|status" {
+			t.Errorf("%s: got %+v", script, cmds)
+		}
+	}
+	if argv := Parse("command -pv git")[0].Argv; argv[0] != "command" {
+		t.Errorf("command -v only looks a name up, got %q", argv)
+	}
+}
+
+func TestWrapperFlagWithItsValueMissing(t *testing.T) {
+	for _, script := range []string{
+		"sudo -u", "sudo -nu", "sudo --user", "env -C", "env -S", "env --unset", "env -S ''", "env -", "nice -n", "exec -a",
+		"time -o", "nohup", "builtin --", "command -p", "echo hi; sudo -g",
+	} {
+		Parse(script) // must not panic
+	}
+}
+
+func TestRedirectOperators(t *testing.T) {
+	for _, op := range []string{">", ">>", ">|", ">&", "&>", "&>>", ">!", ">>&", ">&|", "&>|", ">>|"} {
+		for _, script := range []string{"echo x " + op + "out.txt", "echo x " + op + " out.txt"} {
+			r := Parse(script)[0].Redirects
+			if len(r) != 1 || r[0].Op != op || r[0].Target != "out.txt" || r[0].Append != strings.Contains(op, ">>") {
+				t.Errorf("%s: got %+v", script, r)
+			}
+		}
+	}
+	for _, script := range []string{"echo x 2>&1", "echo x >&2", "echo x >& 2", "echo x >&-", "echo x 3>&2-", "echo x >&2 | cat"} {
+		if cmd := Parse(script)[0]; len(cmd.Redirects) != 0 || strings.Join(cmd.Argv, "|") != "echo|x" {
+			t.Errorf("%s: got %+v", script, cmd)
+		}
+	}
+}
+
+func TestParseUnclosedSubstitutionsInLinearTime(t *testing.T) {
+	start := time.Now()
+	Parse(strings.Repeat("$(a ", 250_000))
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("1 MB took %v", took)
+	}
+}
+
+func TestParseSubstitutionsAroundUnclosedOnes(t *testing.T) {
+	for script, inner := range map[string]string{
+		`echo $(a $(rm x)`:         "rm x",
+		`echo $(a ")" $(rm x) b)`:  "rm x",
+		`echo "$(a '(' $(rm x) )"`: "rm x",
+		`echo $(a \( $(rm x))`:     "rm x",
+	} {
+		found := false
+		for _, cmd := range Parse(script) {
+			found = found || strings.Join(cmd.Argv, " ") == inner
+		}
+		if !found {
+			t.Errorf("%s: %q not found in %+v", script, inner, Parse(script))
+		}
 	}
 }

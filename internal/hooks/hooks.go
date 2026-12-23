@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,9 +34,9 @@ type InstallOptions struct {
 
 // InstallResult reports what was updated for a single harness.
 type InstallResult struct {
-	Harness Harness `json:"harness"`
-	Path    string  `json:"path"`
-	Changed bool    `json:"changed"`
+	Harness Harness  `json:"harness"`
+	Path    string   `json:"path"`
+	Changed bool     `json:"changed"`
 	Removed []string `json:"removed,omitempty"`
 }
 
@@ -736,6 +737,13 @@ func readJSONMap(path string) (map[string]any, []byte, error) {
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
 	}
+	// Decode again with numbers kept as text: float64 rounds large ones.
+	root = nil
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return nil, nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
+	}
 	if root == nil {
 		root = map[string]any{}
 	}
@@ -746,16 +754,22 @@ func writeJSONMapIfChanged(path string, root map[string]any, orig []byte, change
 	if !changed && orig != nil {
 		return nil
 	}
-	encoded, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
+	var encoded bytes.Buffer
+	enc := json.NewEncoder(&encoded)
+	enc.SetEscapeHTML(false) // keep && in hook commands readable
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
-	_, err = writeFileIfChanged(path, encoded, 0o644)
+	_, err := writeFileIfChanged(path, encoded.Bytes(), 0o644)
 	return err
 }
 
 func writeFileIfChanged(path string, data []byte, defaultMode os.FileMode) (bool, error) {
+	// Write through a symlink, such as one into a dotfiles repo, instead of replacing it.
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
 	mode := defaultMode
 	if existing, err := os.ReadFile(path); err == nil {
 		if string(existing) == string(data) {

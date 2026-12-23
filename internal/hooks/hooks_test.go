@@ -149,3 +149,35 @@ func writeFixture(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestInstallKeepsSymlinkAndValues(t *testing.T) {
+	home := t.TempDir()
+	path := claudePath(home)
+	target := filepath.Join(home, "dotfiles", "settings.json")
+	for _, dir := range []string{filepath.Dir(path), filepath.Dir(target)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(target, []byte(`{"id": 12345678901234567890, "run": "a && b"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(InstallOptions{Home: home, BinPath: "/x/fleet-guard", Harnesses: []Harness{Claude}}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the symlink was replaced: %v %v", info, err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"12345678901234567890", "a && b", "/x/fleet-guard"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("%q is missing from %s", want, data)
+		}
+	}
+}
