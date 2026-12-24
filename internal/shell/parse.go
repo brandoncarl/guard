@@ -33,6 +33,9 @@ type Command struct {
 	// InvalidMannersFlag is the first unknown flag given to "manners run". Where its command starts is
 	// then unclear, so Argv still starts at "manners".
 	InvalidMannersFlag string
+	// Partial is set when Envs and Argv leave out something the source had, such as sudo, a redirect or
+	// "+=", so joining them again would give a different command.
+	Partial bool
 }
 
 type pendingHeredoc struct {
@@ -55,6 +58,7 @@ func parse(src string, depth int) []Command {
 	var hasWord bool
 	var word strings.Builder
 	var wordQuoted bool
+	var nameQuoted bool // the word's first quote came before any NAME=, so it is not an assignment
 	var hasCmd bool
 	var substs []string
 	var pending []pendingHeredoc
@@ -71,8 +75,8 @@ func parse(src string, depth int) []Command {
 		tok := word.String()
 		word.Reset()
 		hasWord = false
-		quoted := wordQuoted
-		wordQuoted = false
+		isAssign := !nameQuoted
+		wordQuoted, nameQuoted = false, false
 
 		if expectHeredocDelim {
 			expectHeredocDelim = false
@@ -99,13 +103,23 @@ func parse(src string, depth int) []Command {
 		}
 
 		hasCmd = true
-		if len(cur.Argv) == 0 && !quoted {
+		if len(cur.Argv) == 0 && isAssign {
 			if name, val, ok := splitEnvAssign(tok); ok {
 				cur.Envs = append(cur.Envs, EnvVar{Name: name, Value: val})
+				cur.Partial = cur.Partial || tok[len(name)] == '+'
 				return
 			}
 		}
 		cur.Argv = append(cur.Argv, tok)
+	}
+
+	startQuote := func() {
+		if !wordQuoted {
+			_, _, ok := splitEnvAssign(word.String())
+			nameQuoted = !ok
+		}
+		hasWord = true
+		wordQuoted = true
 	}
 
 	flushCmd := func() {
@@ -115,9 +129,9 @@ func parse(src string, depth int) []Command {
 		expectHeredocDelim = false
 		if hasCmd || len(cur.Argv) > 0 || len(cur.Envs) > 0 || len(cur.Redirects) > 0 || len(cur.Heredocs) > 0 {
 			cmds = append(cmds, cur)
-			cur = Command{}
 			hasCmd = false
 		}
+		cur = Command{}
 	}
 
 	n := len(src)
@@ -126,6 +140,7 @@ func parse(src string, depth int) []Command {
 	// readRedirect reads an output operator that began at start and whose first '>' is at i: >, >>,
 	// >&, &>, >| and zsh's >!, or a mix such as >>&.
 	readRedirect := func(start int) {
+		cur.Partial = true
 		i++
 		expectRedirAppend = i < n && src[i] == '>'
 		if expectRedirAppend {
@@ -150,8 +165,7 @@ func parse(src string, depth int) []Command {
 
 		// Inside single quotes
 		if c == '\'' {
-			hasWord = true
-			wordQuoted = true
+			startQuote()
 			i++
 			for i < n && src[i] != '\'' {
 				word.WriteByte(src[i])
@@ -165,8 +179,7 @@ func parse(src string, depth int) []Command {
 
 		// Inside double quotes
 		if c == '"' {
-			hasWord = true
-			wordQuoted = true
+			startQuote()
 			i++
 			for i < n && src[i] != '"' {
 				ch := src[i]
@@ -216,8 +229,7 @@ func parse(src string, depth int) []Command {
 					i += 2
 					continue
 				}
-				hasWord = true
-				wordQuoted = true
+				startQuote()
 				word.WriteByte(src[i+1])
 				i += 2
 				continue
@@ -289,6 +301,7 @@ func parse(src string, depth int) []Command {
 		// Redirections & heredocs
 		if c == '<' {
 			flushWord()
+			cur.Partial = true
 			if i+2 < n && src[i+1] == '<' && src[i+2] == '<' {
 				// Here-string <<< : skip operator; next word is data, not a command.
 				i += 3
@@ -351,7 +364,12 @@ func parse(src string, depth int) []Command {
 
 		// Command separators: ; | || |& ( ) { }
 		if c == ';' || c == '|' || c == '(' || c == ')' {
+			flushWord()
+			if c == '(' && len(cur.Argv) > 0 {
+				cur.Partial = true // the "(" of $((1+1)) or @(a|b) cuts a command in two
+			}
 			flushCmd()
+			cur.Partial = c == ')'
 			if c == '|' && i+1 < n && (src[i+1] == '|' || src[i+1] == '&') {
 				i += 2
 				continue
@@ -372,6 +390,9 @@ func parse(src string, depth int) []Command {
 		}
 
 		// Ordinary character
+		if c == '$' && i+1 < n && (src[i+1] == '\'' || src[i+1] == '"') {
+			cur.Partial = true // $'\n' is not the same word as '$\n'
+		}
 		hasWord = true
 		word.WriteByte(c)
 		i++
@@ -396,14 +417,20 @@ func normalizeCommand(cmd Command) Command {
 		return r.Op == "<" || r.Op == "<<<" || (r.Op == ">&" && isFD(r.Target))
 	})
 
-	// Strip transparent wrapper prefixes (command, builtin, nohup, time, nice, exec, sudo, env, manners run).
+	// Strip transparent wrapper prefixes (command, builtin, nohup, time, timeout, nice, exec, sudo, env,
+	// manners run) and the keywords that a command can follow.
 	for len(cmd.Argv) > 0 {
 		args := cmd.Argv[1:]
 		switch filepath.Base(cmd.Argv[0]) {
+		case "if", "then", "elif", "else", "while", "until", "do", "!":
+			args = cmd.takeVars(args, "")
 		case "builtin", "nohup":
 			args = args[SkipFlags(args, ""):]
 		case "time":
 			args = args[SkipFlags(args, "fo", "--format", "--output"):]
+		case "timeout", "gtimeout":
+			args = args[SkipFlags(args, "ks", "--kill-after", "--signal"):]
+			args = args[min(1, len(args)):] // the duration
 		case "nice":
 			args = args[SkipFlags(args, "n", "--adjustment"):]
 		case "exec":
@@ -442,8 +469,15 @@ func normalizeCommand(cmd Command) Command {
 			return cmd
 		}
 		cmd.Argv = args
+		cmd.Partial = true
 	}
 	return cmd
+}
+
+// StripWrappers returns the command that argv runs once wrappers such as env and manners run are
+// stripped. It leaves argv itself unchanged.
+func StripWrappers(argv []string) Command {
+	return normalizeCommand(Command{Argv: slices.Clone(argv)}) // takeVars can write into its words
 }
 
 // takeVars strips the flags and NAME=value words that sudo and env accept before a command. It adds
@@ -698,12 +732,16 @@ func scanBacktick(src string, start int) (string, int) {
 	return "", start
 }
 
+// splitEnvAssign splits NAME=value or NAME+=value.
 func splitEnvAssign(tok string) (string, string, bool) {
 	eq := strings.IndexByte(tok, '=')
 	if eq <= 0 {
 		return "", "", false
 	}
-	name := tok[:eq]
+	name := strings.TrimSuffix(tok[:eq], "+")
+	if name == "" {
+		return "", "", false
+	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'

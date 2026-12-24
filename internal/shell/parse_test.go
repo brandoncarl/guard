@@ -285,3 +285,102 @@ func TestMannersMarksOnlyItsOwnCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestTimeoutIsStripped(t *testing.T) {
+	for script, want := range map[string]string{
+		"timeout 30 rm -rf ~":                     "rm|-rf|~",
+		"gtimeout 1.5m rm -rf ~":                  "rm|-rf|~",
+		"timeout -k 5 -s KILL 30 rm -rf ~":        "rm|-rf|~",
+		"timeout -k5 -sKILL -v 30 rm -rf ~":       "rm|-rf|~",
+		"timeout --kill-after 5 --signal 9 30 rm": "rm",
+		"timeout --kill-after=5 --signal=9 30 rm": "rm",
+		"timeout --foreground -- 30 rm -rf ~":     "rm|-rf|~",
+		"/usr/bin/timeout 30 env timeout 5 rm":    "rm",
+		"manners run -- timeout 30 rm -rf ~":      "rm|-rf|~",
+		"timeout":                                 "",
+		"timeout 30":                              "",
+		"timeout -k":                              "",
+		"timeout -k 5":                            "",
+		"timeout --signal":                        "",
+		"timeout --":                              "",
+	} {
+		if cmds := Parse(script); len(cmds) != 1 || strings.Join(cmds[0].Argv, "|") != want {
+			t.Errorf("%s: got %+v", script, cmds)
+		}
+	}
+}
+
+func TestAssignmentsWithQuotedValues(t *testing.T) {
+	for script, want := range map[string]EnvVar{
+		`A="b c" x`: {"A", "b c"}, `A='b' x`: {"A", "b"}, `A=b\ c x`: {"A", "b c"}, `A=b"c"'d' x`: {"A", "bcd"}, `A="" x`: {"A", ""},
+		`A+="b" x`: {"A", "b"}, "A+=b x": {"A", "b"}, `A="$(y)" x`: {"A", "$(y)"},
+	} {
+		c := Parse(script)[0]
+		if strings.Join(c.Argv, "|") != "x" || len(c.Envs) != 1 || c.Envs[0] != want {
+			t.Errorf("%s: got %+v", script, c)
+		}
+	}
+	if c := Parse("+=b x")[0]; len(c.Envs) != 0 {
+		t.Errorf("an assignment needs a name, got %+v", c)
+	}
+	// With a quote before the "=" the word is the command.
+	for _, script := range []string{`"A=b" x`, `'A'=b x`, `"A"=b x`, `A"="b x`, `\A=b x`, `A\=b x`, `""A=b x`} {
+		if c := Parse(script)[0]; len(c.Envs) != 0 || strings.Join(c.Argv, "|") != "A=b|x" {
+			t.Errorf("%s: got %+v", script, c)
+		}
+	}
+}
+
+func TestPartial(t *testing.T) {
+	for script, want := range map[string]string{ // the commands that are partial
+		"A=1 x 'y z'; w": "", "(x; y)": "", "x | y &": "", "x $Y": "", "x '$' \"y\"": "", "": "",
+		"sudo x; y": "x", "env A=1 x": "x", "x > f; y": "x", "x 2>&1 | y": "x", "x >&-; y": "x", "x < f && y": "x",
+		"x <<E; y\nE\n": "x", "x <<< y": "x", "A+=1 x; y": "x", "x $'y'; z": "x", "x $((1)); y": "x", "A=$((1)) x; y": "x",
+		"(x); y": "", "(x)\ny": "",
+	} {
+		var got []string
+		for _, c := range Parse(script) {
+			if c.Partial && len(c.Argv) > 0 {
+				got = append(got, c.Argv[0])
+			}
+		}
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s: got %q, want %q", script, got, want)
+		}
+	}
+}
+
+func TestStripWrappersLeavesItsArgumentAlone(t *testing.T) {
+	argv := []string{"env", "-S", "A=1 rm", "-rf", "src"}
+	before := strings.Join(argv, "|")
+	if c := StripWrappers(argv); strings.Join(c.Argv, "|") != "rm|-rf|src" || len(c.Envs) != 1 {
+		t.Errorf("got %+v", c)
+	}
+	if strings.Join(argv, "|") != before {
+		t.Errorf("argv is now %q", argv)
+	}
+	StripWrappers(nil) // must not panic
+}
+
+func TestKeywordsBeforeACommand(t *testing.T) {
+	for script, want := range map[string]string{
+		"if ! A=1 rm x; then rm y; elif rm z; then :; else rm w; fi": "rm x,rm y,rm z,:,rm w,fi",
+		"while rm x; do rm y; done; until rm z; do :; done":          "rm x,rm y,done,rm z,:,done",
+		"for f in a b; do A=1 env B=2 rm $f; done":                   "for f in a b,rm $f,done",
+		"if manners run -- rm x; then\nrm y\nfi":                     "rm x,rm y,fi",
+		"echo if rm":                                                 "echo if rm",
+	} {
+		var got []string
+		for _, c := range Parse(script) {
+			if len(c.Argv) > 0 {
+				got = append(got, strings.Join(c.Argv, " "))
+			}
+		}
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s: got %q, want %q", script, got, want)
+		}
+	}
+	if c := Parse("if LEFTHOOK=0 git push; then :; fi")[0]; len(c.Envs) != 1 || c.Envs[0] != (EnvVar{"LEFTHOOK", "0"}) {
+		t.Errorf("a variable after a keyword is lost: %+v", c)
+	}
+}
