@@ -176,3 +176,112 @@ func TestParseSubstitutionsAroundUnclosedOnes(t *testing.T) {
 		}
 	}
 }
+
+func TestMannersRunIsStripped(t *testing.T) {
+	for script, want := range map[string]string{
+		"manners run -- env rm -rf ~":                     "rm|-rf|~",
+		"manners run rm -rf ~":                            "rm|-rf|~",
+		"/opt/homebrew/bin/manners run -- rm -rf ~":       "rm|-rf|~",
+		"manners run --label build -- rm -rf ~":           "rm|-rf|~",
+		"manners run --label build rm -rf ~":              "rm|-rf|~",
+		"manners run --label=build rm -rf ~":              "rm|-rf|~",
+		"manners run --label= rm -rf ~":                   "rm|-rf|~",
+		"manners run --label --no-nice rm -rf ~":          "rm|-rf|~",
+		"manners run --no-nice rm -rf ~":                  "rm|-rf|~",
+		"manners run --no-nice --label 'a b' -- rm -rf ~": "rm|-rf|~",
+		"manners run -- nohup rm -rf ~":                   "rm|-rf|~",
+		"manners run -- time -p rm -rf ~":                 "rm|-rf|~",
+		"manners run -- nice -n 5 rm -rf ~":               "rm|-rf|~",
+		"manners run -- command rm -rf ~":                 "rm|-rf|~",
+		"manners run -- exec -a x rm -rf ~":               "rm|-rf|~",
+		`manners run -- env -S "rm -rf ~"`:                "rm|-rf|~",
+		"manners run -- sudo -u root rm -rf ~":            "rm|-rf|~",
+		"manners run -- manners run --label x rm -rf ~":   "rm|-rf|~",
+		"sudo nohup manners run -- rm -rf ~":              "rm|-rf|~",
+		`env -S "manners run -- rm -rf ~"`:                "rm|-rf|~",
+		"manners run -- rm --timeout 30":                  "rm|--timeout|30",
+		"manners run -- --timeout 30":                     "--timeout|30", // after "--" it is the command
+		"manners run":                                     "",
+		"manners run --":                                  "",
+		"manners run --label":                             "",
+		"manners run --label x":                           "",
+		"manners run --no-nice":                           "",
+		"manners run -- manners run":                      "",
+		"manners run -- manners status":                   "manners|status",
+		"manners run -- command -v rm":                    "command|-v|rm",
+	} {
+		cmds := Parse(script)
+		if len(cmds) != 1 || strings.Join(cmds[0].Argv, "|") != want || !cmds[0].WrappedByManners || cmds[0].InvalidMannersFlag != "" {
+			t.Errorf("%s: got %+v", script, cmds)
+		}
+	}
+}
+
+func TestMannersRunKeepsVariables(t *testing.T) {
+	for _, script := range []string{
+		"FOO=1 env manners run -- x", "env FOO=1 manners run -- x", "manners run -- env FOO=1 x", "FOO=1 manners run x",
+	} {
+		c := Parse(script)[0]
+		if strings.Join(c.Argv, "|") != "x" || !c.WrappedByManners || len(c.Envs) != 1 || c.Envs[0] != (EnvVar{"FOO", "1"}) {
+			t.Errorf("%s: got %+v", script, c)
+		}
+	}
+}
+
+func TestMannersRunUnknownFlag(t *testing.T) {
+	for _, tc := range []struct {
+		script, flag, argv string
+		wrapped            bool
+	}{
+		{"manners run --timeout 30 rm -rf ~", "--timeout", "manners|run|--timeout|30|rm|-rf|~", false},
+		{"manners run --timeout=30 rm", "--timeout=30", "manners|run|--timeout=30|rm", false},
+		{"manners run --no-nice=x rm", "--no-nice=x", "manners|run|--no-nice=x|rm", false},
+		{"manners run --labels x rm", "--labels", "manners|run|--labels|x|rm", false},
+		{"manners run -n rm", "-n", "manners|run|-n|rm", false},
+		{"manners run - rm", "-", "manners|run|-|rm", false},
+		{"manners run --help", "--help", "manners|run|--help", false},
+		{"manners run --no-nice --label x -q -- rm", "-q", "manners|run|--no-nice|--label|x|-q|--|rm", false},
+		{"manners run --label rm -rf ~", "-rf", "manners|run|--label|rm|-rf|~", false}, // rm is the label
+		{"sudo /bin/manners run -n rm", "-n", "/bin/manners|run|-n|rm", false},
+		{"manners run -- manners run -n rm", "-n", "manners|run|-n|rm", true}, // the outer one was stripped
+	} {
+		cmds := Parse(tc.script)
+		if len(cmds) != 1 || cmds[0].InvalidMannersFlag != tc.flag || strings.Join(cmds[0].Argv, "|") != tc.argv ||
+			cmds[0].WrappedByManners != tc.wrapped {
+			t.Errorf("%s: got %+v", tc.script, cmds)
+		}
+	}
+}
+
+func TestMannersMarksOnlyItsOwnCommand(t *testing.T) {
+	for script, want := range map[string]string{ // "+" marks a wrapped command
+		"manners run -- go build && go test": "+go build, go test",
+		"go build; manners run -- go test":   "go build, +go test",
+		"manners run -- go build | tee log":  "+go build, tee log",
+		"manners run -- echo $(rm -rf ~)":    "+echo $(rm -rf ~), rm -rf ~",
+		`manners run -- echo "$(rm -rf ~)"`:  "+echo $(rm -rf ~), rm -rf ~",
+		"manners run -- echo `rm -rf ~`":     "+echo `rm -rf ~`, rm -rf ~",
+		"echo $(manners run -- rm -rf ~)":    "echo $(manners run -- rm -rf ~), +rm -rf ~",
+		"manners ticket list":                "manners ticket list",
+		"manners ticket run -n":              "manners ticket run -n",
+		"manners status":                     "manners status",
+		"manners --help run":                 "manners --help run",
+		"manners":                            "manners",
+		"echo manners run -n":                "echo manners run -n",
+	} {
+		var got []string
+		for _, cmd := range Parse(script) {
+			text := strings.Join(cmd.Argv, " ")
+			if cmd.WrappedByManners {
+				text = "+" + text
+			}
+			got = append(got, text)
+			if cmd.InvalidMannersFlag != "" {
+				t.Errorf("%s: unknown flag %q", script, cmd.InvalidMannersFlag)
+			}
+		}
+		if strings.Join(got, ", ") != want {
+			t.Errorf("%s: got %q, want %q", script, got, want)
+		}
+	}
+}

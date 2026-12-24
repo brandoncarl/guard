@@ -27,6 +27,12 @@ type Command struct {
 	Argv      []string
 	Redirects []Redirect
 	Heredocs  []string
+
+	// WrappedByManners is set when a "manners run" prefix was stripped from Argv.
+	WrappedByManners bool
+	// InvalidMannersFlag is the first unknown flag given to "manners run". Where its command starts is
+	// then unclear, so Argv still starts at "manners".
+	InvalidMannersFlag string
 }
 
 type pendingHeredoc struct {
@@ -390,7 +396,7 @@ func normalizeCommand(cmd Command) Command {
 		return r.Op == "<" || r.Op == "<<<" || (r.Op == ">&" && isFD(r.Target))
 	})
 
-	// Strip transparent wrapper prefixes (command, builtin, nohup, time, nice, exec, sudo, env).
+	// Strip transparent wrapper prefixes (command, builtin, nohup, time, nice, exec, sudo, env, manners run).
 	for len(cmd.Argv) > 0 {
 		args := cmd.Argv[1:]
 		switch filepath.Base(cmd.Argv[0]) {
@@ -414,6 +420,17 @@ func normalizeCommand(cmd Command) Command {
 				"--type", "--user")
 		case "env":
 			args = cmd.takeVars(args, "aCPSu", "--argv0", "--chdir", "--split-string", "--unset")
+		case "manners":
+			if len(args) == 0 || args[0] != "run" {
+				return cmd // only "run" takes a command
+			}
+			n, unknown := skipMannersFlags(args[1:])
+			if unknown != "" {
+				cmd.InvalidMannersFlag = unknown
+				return cmd
+			}
+			cmd.WrappedByManners = true
+			args = args[1+n:]
 		case "export":
 			for _, a := range args {
 				if name, val, ok := splitEnvAssign(a); ok {
@@ -459,6 +476,24 @@ func (cmd *Command) takeVars(args []string, short string, long ...string) []stri
 		copy(args, words)
 	}
 	return args
+}
+
+// skipMannersFlags returns how many of args, the words after "manners run", come before the wrapped
+// command. Unlike SkipFlags it stops at a flag it does not know and returns that flag.
+func skipMannersFlags(args []string) (n int, unknown string) {
+	for n < len(args) && strings.HasPrefix(args[n], "-") {
+		switch {
+		case args[n] == "--":
+			return n + 1, ""
+		case args[n] == "--label":
+			n = min(n+2, len(args)) // the value may be missing
+		case args[n] == "--no-nice", strings.HasPrefix(args[n], "--label="):
+			n++
+		default:
+			return n, args[n]
+		}
+	}
+	return n, ""
 }
 
 // SkipFlags returns how many of args come before the first operand: flags, their values and "--".
