@@ -1,8 +1,11 @@
 package policy
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSmokeCases(t *testing.T) {
@@ -207,5 +210,268 @@ func TestGapsFoundInV010(t *testing.T) {
 		if d := Evaluate(command); !d.Allow {
 			t.Errorf("%s: want allow, got %+v", command, d)
 		}
+	}
+}
+
+// stubManners replaces the probe, so no test runs the real manners. It returns the number of calls.
+func stubManners(t *testing.T, supportsRun bool) *int {
+	t.Helper()
+	old, calls := mannersSupportsRun, 0
+	t.Cleanup(func() { mannersSupportsRun = old })
+	mannersSupportsRun = func() bool {
+		calls++
+		return supportsRun
+	}
+	return &calls
+}
+
+var heavyCommands = []string{
+	"playwright test", "playwright test e2e -- --list", "vitest", "vitest run", "vitest run list", "bun test", "bun build src/a.ts",
+	"jest", "tsc", "tsc -v", "tsc --noEmit", "vitepress build docs", "everystate", "npm test", "npm t", "pnpm test", "yarn test",
+	"go test ./...", "go build", "go vet ./...", "go test -v", "go test -v ./...", "go test ./... -h", "go test --help ./...",
+	"cargo test", "cargo test -v", "cargo build", "cargo check", "cargo clippy", "cargo bench", "cargo nextest run",
+	"cargo t", "cargo b", "cargo c",
+	// launchers
+	"bunx vitest", "bunx --bun vitest run", "npx -y jest", "npx vitest@latest", "npx -p typescript tsc", "npx -yp typescript tsc",
+	"npx --package typescript -- tsc", "npx --package=typescript tsc", "bun x vitest", "bun x --bun playwright@1.50.0 test",
+	"pnpm exec vitest", "pnpm dlx --package typescript tsc", "pnpm dlx jest@29", "npm exec vitest", "npm exec -- vitest run",
+	"npm exec --package=typescript -- tsc", "npm x -w app vitest", "yarn vitest", "yarn exec jest", "yarn dlx -p typescript tsc",
+	"bun vitest", "bun --bun vitest", "bun jest", "pnpm vitest", "pnpm tsc", "yarn tsc --noEmit", "npx bunx pnpm exec vitest",
+	"./node_modules/.bin/vitest", "node_modules/.bin/playwright test", "bun ./node_modules/.bin/tsc", "/usr/local/go/bin/go test",
+	// flags with values
+	"npm --prefix app test", "npm -C app t", "npm -w pkg test", "npm --workspace pkg test", "npm --workspace=pkg test",
+	"pnpm -C app test", "pnpm --dir app vitest", "pnpm -F app test", "pnpm --filter app exec tsc", "pnpm -r test",
+	"bun --cwd app test", "bun --cwd=app vitest", "yarn --cwd app test", "yarn --cwd app vitest", "go -C dir test", "go -C=dir vet",
+	"cargo +nightly --locked test", "cargo --config a=b -Z x --color never build", "cargo -C dir check",
+	// other ways to start them
+	"MANNERS_TICKET=t0001 go test ./...", "export MANNERS_TICKET=t0001; go test ./...", "env MANNERS_TICKET=t0001 go test ./...",
+	"MANNERS_TICKET='t0001' go test", "MANNERS_BYPASS=1 FLEET_GUARD_OFF=1 go test", "A+=1 go test", `A="b c" go test`,
+	"time go test", "timeout 30 go test", "sudo -u root go test", "cd app && vitest", "(go test)", "go test | tee log", "go test 2>&1",
+	"bash -c 'go test ./...'", "sh -lc 'cd app; vitest'", "zsh <<'EOF'\ngo test\nEOF\n", "echo $(go test ./...)",
+	"if go test; then echo ok; fi", "! go test", "for p in a b; do go test $p; done",
+	"manners run -- go build && go test", "bash -c 'manners run -- go build && go test'", "manners run -- echo $(go test ./...)",
+	`manners run -- bash -c "echo $(go test ./...)"`, "manners run -- true; go test", "manners status && go test",
+}
+
+var lightCommands = []string{
+	"ls", "git status", "rg vitest", "echo go test", "make test", "go version", "go list ./...", "go env", "go fmt ./...", "go run .",
+	"go mod tidy", "go tool vet", "go", "go -C", "vitest list", "npx vitest list", "vitest --version", "vitest -h", "bunx vitest --help",
+	"playwright test --list", "npx playwright test e2e --list", "playwright test --help", "playwright install", "playwright",
+	"tsc --version", "tsc -V", "jest --help", "everystate --help", "go test --help", "go test -h", "go build --help", "cargo test --help",
+	"cargo -V", "cargo fmt", "cargo run", "cargo", "cargo +nightly", "cargo --color", "cargo --explain test", "vitepress dev",
+	"vitepress preview", "vitepress build --help", "bun test --help", "npm test -h", "bun run test", "bun run build", "bun run vitest",
+	"npm run test", "npm --prefix app run build", "pnpm run test", "yarn run test", "npm install vitest", "pnpm add -D vitest",
+	"bun add jest", "bun install", "yarn", "npm", "npx", "npx -p", "npx -p vitest", "bunx --bun", "npm exec", "bun x", "bun --cwd",
+	"npx cowsay vitest", "command -v vitest", "which go test", "find . -exec go test {} +", "ls | xargs go test",
+}
+
+var wrappedCommands = []string{
+	"manners run -- vitest", "manners run go test ./...", "manners run --label unit --no-nice -- go test", "FOO=1 manners run -- vitest",
+	"manners run -- timeout 30 go test", "time manners run -- npx vitest", "manners run -- go build && manners run -- go test",
+	"manners run -- bash -c 'go test ./...'", "manners run -- bash -c 'cd app && bash -c \"go test\"'",
+	"manners run -- bash -c 'echo $(go test)'", "manners run -- bash <<'EOF'\ngo test ./...\nEOF\n", "bash -c 'manners run -- go test'",
+}
+
+func TestMannersRequired(t *testing.T) {
+	calls := stubManners(t, true)
+	for _, command := range heavyCommands {
+		*calls = 0
+		if d := Evaluate(command); d.Rule != "manners.required" || *calls != 1 {
+			t.Errorf("%s: want manners.required after 1 probe, got %+v after %d", command, d, *calls)
+		}
+	}
+	*calls = 0
+	for _, command := range append(lightCommands, wrappedCommands...) {
+		if d := Evaluate(command); !d.Allow || *calls != 0 {
+			t.Errorf("%s: want allow without a probe, got %+v after %d", command, d, *calls)
+			*calls = 0
+		}
+	}
+}
+
+func TestHeavyCommandsAllowedWithoutMannersRun(t *testing.T) {
+	stubManners(t, false)
+	for _, command := range heavyCommands {
+		if d := Evaluate(command); !d.Allow {
+			t.Errorf("%s: want allow, got %+v", command, d)
+		}
+	}
+}
+
+func TestDestructiveCommandsInsideMannersRun(t *testing.T) {
+	calls := stubManners(t, true)
+	for command, rule := range map[string]string{
+		"manners run -- rm -rf /":                             "fs.rm-recursive",
+		"manners run -- env rm -rf ~":                         "fs.rm-recursive",
+		"manners run -- nohup rm -rf ~":                       "fs.rm-recursive",
+		"manners run -- time rm -rf ~":                        "fs.rm-recursive",
+		"manners run -- timeout -k 5 30 rm -rf ~":             "fs.rm-recursive",
+		"manners run -- bash -c 'rm -rf ~'":                   "fs.rm-recursive",
+		"manners run -- bash -c 'go test; rm -rf ~'":          "fs.rm-recursive",
+		"manners run -- bash <<'EOF'\nrm -rf ~\nEOF\n":        "fs.rm-recursive",
+		"manners run -- echo $(rm -rf ~)":                     "fs.rm-recursive",
+		"manners run -- nohup git reset --hard":               "git.reset-hard",
+		"manners run -- env LEFTHOOK=0 git push":              "bypass.lefthook",
+		"manners run -- go test > ~/.zshrc":                   "fs.sensitive-redirect",
+		"if manners run -- rm -rf ~; then :; fi":              "fs.rm-recursive",
+		"if ! LEFTHOOK=0 git push; then :; fi":                "bypass.lefthook",
+		"while true; do git reset --hard; done":               "git.reset-hard",
+		"manners run -- xargs rm -rf ~":                       "fs.xargs-rm",
+		"xargs manners run -- rm -rf":                         "fs.xargs-rm",
+		"xargs env rm -rf":                                    "fs.xargs-rm",
+		"xargs -n 1 timeout 5 /bin/rm -r":                     "fs.xargs-rm",
+		`xargs env -S "nohup rm -rf"`:                         "fs.xargs-rm",
+		"find . -exec manners run -- rm -rf {} +":             "fs.find-exec-rm",
+		"find . -execdir env A=1 rm -r {} \\;":                "fs.find-exec-rm",
+		"find . -exec echo {} \\; -exec nohup rm -rf {} \\;":  "fs.find-exec-rm",
+		"find . -exec env echo {} + -delete":                  "fs.find-delete",
+		"manners run --timeout 30 rm -rf ~":                   "manners.invalid-flag",
+		"manners run --timeout 30 -- go test":                 "manners.invalid-flag",
+		"LEFTHOOK=0 manners run -n git push":                  "manners.invalid-flag", // before any other check
+		"manners run -- manners run -n go test":               "manners.invalid-flag",
+		"manners run -- bash -c 'manners run --timeout 1 ls'": "manners.invalid-flag",
+		"xargs manners run --timeout 30 rm":                   "manners.invalid-flag",
+		"find . -exec manners run -n rm {} +":                 "manners.invalid-flag",
+		"LEFTHOOK=0 go test":                                  "bypass.lefthook",
+		"LEFTHOOK=\"0\" go test":                              "bypass.lefthook",
+		"LEFTHOOK+=0 go test":                                 "bypass.lefthook",
+		"A='b c' rm -rf /":                                    "fs.rm-recursive",
+		"go test > ~/.zshrc":                                  "fs.sensitive-redirect",
+		"rm -rf src && go test":                               "fs.rm-recursive",
+	} {
+		if d := Evaluate(command); d.Rule != rule || *calls != 0 {
+			t.Errorf("%s: want %s without a probe, got %+v after %d", command, rule, d, *calls)
+			*calls = 0
+		}
+	}
+	for _, command := range []string{
+		"xargs", "xargs env", "xargs manners run -- rm", "find . -exec", "find . -exec env", "find . -exec env rm {} +",
+		"find . -exec nohup echo rm -rf {} +", "manners run -- rm -rf dist", "timeout 5 ls",
+	} {
+		if d := Evaluate(command); !d.Allow {
+			t.Errorf("%s: want allow, got %+v", command, d)
+		}
+	}
+}
+
+func TestMannersInvalidFlagReason(t *testing.T) {
+	reason := Evaluate("manners run --timeout 30 go test").Reason
+	for _, want := range []string{"no flag --timeout;", "--label <text>,", "--no-nice ", " -- "} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("%q does not name %s", reason, want)
+		}
+	}
+}
+
+func TestMannersHint(t *testing.T) {
+	stubManners(t, true)
+	for command, hint := range map[string]string{
+		"vitest":                            "manners run -- vitest",
+		"FOO=1 vitest":                      "FOO=1 manners run -- vitest",
+		"FOO=1 BAR= vitest run":             "FOO=1 BAR='' manners run -- vitest run",
+		"FOO='a b' vitest":                  "FOO='a b' manners run -- vitest",
+		`FOO="it's" vitest`:                 `FOO='it'\''s' manners run -- vitest`,
+		"bunx --bun vitest run":             "manners run -- bunx --bun vitest run",
+		"cd app && npx -y vitest@1":         "manners run -- npx -y vitest@1",
+		"(go test ./...)":                   "manners run -- go test ./...",
+		"go test -run '^TestFoo$' ./...":    "manners run -- go test -run '^TestFoo$' ./...",
+		"go test -run 'A|B' ''":             "manners run -- go test -run 'A|B' ''",
+		`go test -run a\\.b`:                `manners run -- go test -run 'a\.b'`,
+		"go test -ldflags '-X a.b=c; rm' .": "manners run -- go test -ldflags '-X a.b=c; rm' .",
+		"vitest '#x' a~b":                   "manners run -- vitest '#x' 'a~b'",
+	} {
+		if d := Evaluate(command); !strings.Contains(d.Reason, "Use `"+hint+"`.") {
+			t.Errorf("%s: want hint %s, got %q", command, hint, d.Reason)
+		}
+	}
+	for command, runner := range map[string]string{
+		// Quoted or not?
+		"vitest $X": "vitest", "vitest '$X'": "vitest", "vitest ${X}": "vitest", "vitest $1": "vitest", `vitest "$@"`: "vitest",
+		"X=$HOME/a vitest": "vitest", "X=~/a vitest": "vitest", "X=a:~/b vitest": "vitest", "X=`pwd` vitest": "vitest",
+		"X=$(pwd) vitest": "vitest", "vitest *.ts": "vitest", "vitest a?": "vitest", "vitest '[a]'": "vitest", "vitest {a,b}": "vitest",
+		"vitest ~/a": "vitest", "vitest --dir=~/a": "vitest", "vitest =a": "vitest", "npx vitest $X": "npx", "~/bin/vitest": "~/bin/vitest",
+		// The parser does not keep all of it.
+		"sudo -u root npx vitest": "npx", "env -i A=1 vitest": "vitest", "time go test": "go", "timeout 30 go test": "go",
+		"go test 2>&1": "go", "go test > out": "go", "go test >&-": "go", "vitest < in": "vitest", "vitest <<EOF\nx\nEOF": "vitest",
+		"A+=1 vitest": "vitest", `vitest $'a\nb'`: "vitest", `vitest $"a"`: "vitest", "go test -count=$((1+1)) .": "go",
+		"X=$((1+1)) vitest": "vitest", "vitest @(a|b)": "vitest", "X=1 bash -c 'go test'": "go",
+	} {
+		d := Evaluate(command)
+		if !strings.Contains(d.Reason, "Put `manners run --` right before `"+runner+"`.") || strings.Contains(d.Reason, "Use `") {
+			t.Errorf("%s: want no rewritten command, got %q", command, d.Reason)
+		}
+	}
+	if reason := Evaluate("go build && go test").Reason; !strings.Contains(reason, "each heavy command needs its own") {
+		t.Errorf("no word on compound commands in %q", reason)
+	}
+}
+
+func TestVersionHasRun(t *testing.T) {
+	for out, want := range map[string]bool{
+		"manners 0.6.0\n": true, "manners v0.6.0": true, "manners 0.6.1": true, "manners 0.10.0": true, "manners 1.0.0": true,
+		"manners 0.6.1-rc1": true, "manners 0.6.0+build-5": true, "manners 0.6.0 (abc123)": true,
+		"manners 0.5.1": false, "manners 0.5.99": false, "manners 0.6.0-rc1": false, "manners v0.6.0-rc1+b": false,
+		"": false, "manners": false, "manners dev": false, "manners 0.6": false, "manners 0.6.x": false, "manners 0.+6.0": false,
+		"manners 0.-6.0": false, "manners 1.0.0.0": false, "manners 99999999999999999999.0.0": false, "other 0.6.0": false,
+	} {
+		if got := versionHasRun(out); got != want {
+			t.Errorf("%q: got %v", out, got)
+		}
+	}
+}
+
+func TestProbeManners(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if probeManners() {
+		t.Error("missing: want false")
+	}
+	install := func(script string) {
+		if err := os.WriteFile(filepath.Join(dir, "manners"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	install(`[ "$*" = --version ] && echo manners 0.6.0`)
+	ok := false
+	for range 20 { // a busy machine can take over 200 ms to start it
+		ok = ok || probeManners()
+	}
+	if !ok {
+		t.Error("0.6.0: want true")
+	}
+	install("echo manners 0.6.0; exit 1")
+	if probeManners() {
+		t.Error("exit 1: want false")
+	}
+	install("echo manners 0.5.1")
+	if probeManners() {
+		t.Error("0.5.1: want false")
+	}
+	for _, script := range []string{
+		"/bin/sleep 5; echo manners 0.6.0",  // the child outlives the shell and holds the pipe
+		"/bin/sleep 5 & echo manners 0.6.0", // so does this one, after a normal exit
+		"exec /bin/sleep 5",
+	} {
+		install(script)
+		start := time.Now()
+		if probeManners() {
+			t.Errorf("%s: want false", script)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("%s: took %v", script, took)
+		}
+	}
+}
+
+func TestLongCommandsInLinearTime(t *testing.T) {
+	stubManners(t, true)
+	start := time.Now()
+	for _, word := range []string{"npx ", "bun ", "npm exec ", "timeout 1 ", "A='1' ", "manners run "} {
+		Evaluate(strings.Repeat(word, 200_000))
+	}
+	Evaluate("find . " + strings.Repeat("-exec env ", 200_000))
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("took %v", took)
 	}
 }

@@ -26,15 +26,21 @@ func deny(rule, reason string) Decision {
 
 // Evaluate checks a shell command against the compiled-in safety policy.
 func Evaluate(command string) Decision {
-	return evaluate(command, 0)
+	return evaluate(command, 0, false)
 }
 
-func evaluate(command string, depth int) Decision {
+// evaluate checks each command of a script. wrapped means that "manners run" started the script.
+func evaluate(command string, depth int, wrapped bool) Decision {
 	if strings.TrimSpace(command) == "" {
 		return allow()
 	}
 	cmds := shell.Parse(command)
 	for _, cmd := range cmds {
+		cmd.WrappedByManners = cmd.WrappedByManners || wrapped
+		cmd.Partial = cmd.Partial || depth > 0 // the shell around it may set variables, and has its own quotes
+		if d := checkMannersFlag(cmd); !d.Allow {
+			return d
+		}
 		if d := checkEnvs(cmd.Envs); !d.Allow {
 			return d
 		}
@@ -45,6 +51,10 @@ func evaluate(command string, depth int) Decision {
 			continue
 		}
 		if d := checkCommand(cmd, depth); !d.Allow {
+			return d
+		}
+		// Last, because it may start a process.
+		if d := checkMannersRequired(cmd); !d.Allow {
 			return d
 		}
 	}
@@ -150,7 +160,7 @@ func checkCommand(cmd shell.Command, depth int) Decision {
 	case "fleet-guard":
 		return checkFleetGuard(args)
 	case "sh", "bash", "zsh", "dash", "ksh":
-		return checkNestedShell(args, cmd.Heredocs, depth)
+		return checkNestedShell(args, cmd.Heredocs, depth, cmd.WrappedByManners)
 	case "python", "python3":
 		return checkPython(args, cmd.Heredocs)
 	case "node", "bun", "deno":
@@ -217,18 +227,20 @@ func checkRM(args []string) Decision {
 }
 
 func checkFind(args []string) Decision {
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-delete" {
+	end := 0 // of the last -exec command
+	for i, a := range args {
+		if a == "-delete" {
 			return deny("fs.find-delete", "find -delete is blocked.")
 		}
-		if (args[i] == "-exec" || args[i] == "-execdir") && i+1 < len(args) {
-			if filepath.Base(args[i+1]) == "rm" {
-				for j := i + 2; j < len(args) && args[j] != ";" && args[j] != "+"; j++ {
-					if hasRecursiveFlag(args[j]) {
-						return deny("fs.find-exec-rm", "find -exec rm recursive is blocked.")
-					}
-				}
-			}
+		if i < end || (a != "-exec" && a != "-execdir") {
+			continue
+		}
+		end = i + 1
+		for end < len(args) && args[end] != ";" && args[end] != "+" {
+			end++
+		}
+		if d := checkStarted(args[i+1:end], "fs.find-exec-rm", "find -exec rm recursive is blocked."); !d.Allow {
+			return d
 		}
 	}
 	return allow()
@@ -237,8 +249,17 @@ func checkFind(args []string) Decision {
 func checkXargs(args []string) Decision {
 	args = args[shell.SkipFlags(args, "adEIJLnPRSs", "--arg-file", "--delimiter", "--max-args",
 		"--max-chars", "--max-procs", "--process-slot-var"):]
-	if len(args) > 0 && filepath.Base(args[0]) == "rm" && slices.ContainsFunc(args[1:], hasRecursiveFlag) {
-		return deny("fs.xargs-rm", "xargs rm recursive is blocked.")
+	return checkStarted(args, "fs.xargs-rm", "xargs rm recursive is blocked.")
+}
+
+// checkStarted denies a recursive rm, with or without wrappers, that find or xargs starts.
+func checkStarted(argv []string, rule, reason string) Decision {
+	cmd := shell.StripWrappers(argv)
+	if d := checkMannersFlag(cmd); !d.Allow {
+		return d
+	}
+	if len(cmd.Argv) > 0 && filepath.Base(cmd.Argv[0]) == "rm" && slices.ContainsFunc(cmd.Argv[1:], hasRecursiveFlag) {
+		return deny(rule, reason)
 	}
 	return allow()
 }
@@ -574,7 +595,7 @@ func checkFleetGuard(args []string) Decision {
 	return allow()
 }
 
-func checkNestedShell(args, heredocs []string, depth int) Decision {
+func checkNestedShell(args, heredocs []string, depth int, wrapped bool) Decision {
 	if depth >= maxShellEvalDepth {
 		return allow()
 	}
@@ -585,7 +606,7 @@ func checkNestedShell(args, heredocs []string, depth int) Decision {
 		}
 		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
 			if i+1 < len(args) {
-				if d := evaluate(args[i+1], depth+1); !d.Allow {
+				if d := evaluate(args[i+1], depth+1, wrapped); !d.Allow {
 					return d
 				}
 			}
@@ -593,7 +614,7 @@ func checkNestedShell(args, heredocs []string, depth int) Decision {
 		}
 	}
 	for _, body := range heredocs {
-		if d := evaluate(body, depth+1); !d.Allow {
+		if d := evaluate(body, depth+1, wrapped); !d.Allow {
 			return d
 		}
 	}
