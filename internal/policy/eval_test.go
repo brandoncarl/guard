@@ -3,6 +3,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +214,18 @@ func TestGapsFoundInV010(t *testing.T) {
 	}
 }
 
+// stubTickets makes a scheduler that granted only the given tickets. It returns the IDs asked about.
+func stubTickets(t *testing.T, granted ...string) *[]string {
+	t.Helper()
+	old, asked := ticketGranted, []string{}
+	t.Cleanup(func() { ticketGranted = old })
+	ticketGranted = func(id string) bool {
+		asked = append(asked, id)
+		return slices.Contains(granted, id)
+	}
+	return &asked
+}
+
 // stubManners replaces the probe, so no test runs the real manners. It returns the number of calls.
 func stubManners(t *testing.T, supportsRun bool) *int {
 	t.Helper()
@@ -222,6 +235,7 @@ func stubManners(t *testing.T, supportsRun bool) *int {
 		calls++
 		return supportsRun
 	}
+	stubTickets(t)
 	return &calls
 }
 
@@ -285,6 +299,68 @@ func TestMannersRequired(t *testing.T) {
 		if d := Evaluate(command); !d.Allow || *calls != 0 {
 			t.Errorf("%s: want allow without a probe, got %+v after %d", command, d, *calls)
 			*calls = 0
+		}
+	}
+}
+
+func TestGrantedTicket(t *testing.T) {
+	stubManners(t, true)
+	asked := stubTickets(t, "t0042")
+	for _, command := range []string{
+		"MANNERS_TICKET=t0042 go test ./...", "env MANNERS_TICKET=t0042 go test", "MANNERS_TICKET='t0042' bunx vitest run",
+		"cd app && MANNERS_TICKET=t0042 vitest run", "MANNERS_TICKET=t0042 timeout 30 go test",
+		"MANNERS_TICKET=t0042 bash -c 'cd app && go test'", "MANNERS_TICKET=t0042 bash <<'EOF'\ngo test\nEOF\n",
+		"MANNERS_TICKET=t0001 MANNERS_TICKET=t0042 go test",
+	} {
+		*asked = nil
+		if d := Evaluate(command); !d.Allow || !slices.Equal(*asked, []string{"t0042"}) {
+			t.Errorf("%s: want allow after 1 question, got %+v after %v", command, d, *asked)
+		}
+	}
+	for command, rule := range map[string]string{
+		"MANNERS_TICKET=t0001 go test":                      "manners.required", // not granted
+		"MANNERS_TICKET=t0042 go build && go test":          "manners.required", // each command needs one
+		"export MANNERS_TICKET=t0042; go test":              "manners.required",
+		"MANNERS_TICKET=t0042 echo $(go test)":              "manners.required",
+		"MANNERS_TICKET=t0042 rm -rf ~":                     "fs.rm-recursive",
+		"MANNERS_TICKET=t0042 bash -c 'go test; rm -rf ~'":  "fs.rm-recursive",
+		"MANNERS_TICKET=t0042 git push --force origin main": "git.push-force",
+		"MANNERS_TICKET=t0042 LEFTHOOK=0 git push":          "bypass.lefthook",
+	} {
+		if d := Evaluate(command); d.Rule != rule {
+			t.Errorf("%s: want %s, got %+v", command, rule, d)
+		}
+	}
+	// Any other text would take a new ticket, and a command that is not heavy needs none.
+	*asked = nil
+	for _, command := range []string{
+		"MANNERS_TICKET= go test", "MANNERS_TICKET=t1 go test", "MANNERS_TICKET=--json go test", "MANNERS_TICKET=$T go test",
+		"MANNERS_TICKET='rm x' go test", "MANNERS_TICKET=t0042 git status", "MANNERS_TICKET=t0042 manners run -- go test",
+	} {
+		Evaluate(command)
+	}
+	if len(*asked) != 0 {
+		t.Errorf("want no question, got %v", *asked)
+	}
+}
+
+func TestAskTicket(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	for script, want := range map[string]bool{
+		`echo '{"state":"go","id":"t0042","eta_s":0}'`:            true,
+		`echo '{"state":"go","id":null,"eta_s":0}'`:               true, // no scheduler
+		`echo '{"state":"wait","id":"t0042","eta_s":9}'; exit 75`: false,
+		`echo 'unknown ticket t0042' >&2; exit 1`:                 false,
+		`echo go`: false,
+		`[ "$*" = "ticket --json t0042" ] && echo '{"state":"go"}'`: true,
+		`exec sleep 5`: false,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "manners"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := askTicket("t0042"); got != want {
+			t.Errorf("%s: want %v, got %v", script, want, got)
 		}
 	}
 }

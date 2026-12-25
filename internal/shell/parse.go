@@ -30,6 +30,8 @@ type Command struct {
 
 	// WrappedByManners is set when a "manners run" prefix was stripped from Argv.
 	WrappedByManners bool
+	// Ticket is the value of the last MANNERS_TICKET set on this command, or "".
+	Ticket string
 	// InvalidMannersFlag is the first unknown flag given to "manners run". Where its command starts is
 	// then unclear, so Argv still starts at "manners".
 	InvalidMannersFlag string
@@ -413,6 +415,18 @@ func parse(src string, depth int) []Command {
 }
 
 func normalizeCommand(cmd Command) Command {
+	cmd = stripWrappers(cmd)
+	if len(cmd.Argv) > 0 && cmd.Argv[0] != "export" { // export sets it for later commands, not this one
+		for _, e := range cmd.Envs {
+			if e.Name == "MANNERS_TICKET" {
+				cmd.Ticket = e.Value
+			}
+		}
+	}
+	return cmd
+}
+
+func stripWrappers(cmd Command) Command {
 	cmd.Redirects = slices.DeleteFunc(cmd.Redirects, func(r Redirect) bool {
 		return r.Op == "<" || r.Op == "<<<" || (r.Op == ">&" && isFD(r.Target))
 	})

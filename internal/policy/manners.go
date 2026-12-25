@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -54,6 +55,41 @@ func versionHasRun(out string) bool {
 	return c > 0 || (c == 0 && !preRelease)
 }
 
+// ticketGranted reports whether the scheduler lets the holder of this ticket start now. Asking also
+// keeps an unused ticket for 30 more seconds. With no scheduler, manners answers "go" to every ticket.
+// It starts a process. Tests replace it.
+var ticketGranted = askTicket
+
+func askTicket(id string) bool {
+	path, err := exec.LookPath("manners")
+	if err != nil {
+		return false
+	}
+	// A ticket that waits gets no answer until its turn is near, so the time limit means "not yet".
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "ticket", "--json", id)
+	cmd.WaitDelay = 50 * time.Millisecond
+	out, err := cmd.Output()
+	var answer struct {
+		State string `json:"state"`
+	}
+	return err == nil && json.Unmarshal(out, &answer) == nil && answer.State == "go"
+}
+
+// isTicketID reports whether id looks like t0042. "manners ticket" takes a new ticket for any other text.
+func isTicketID(id string) bool {
+	if len(id) != 5 || id[0] != 't' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // checkMannersFlag denies "manners run" with a flag it does not have: which command that would run is
 // unclear, so no other check can be trusted.
 func checkMannersFlag(cmd shell.Command) Decision {
@@ -64,10 +100,19 @@ func checkMannersFlag(cmd shell.Command) Decision {
 		"; it accepts only --label <text>, --no-nice and -- before the command.")
 }
 
-// checkMannersRequired denies a heavy test or build command that does not go through "manners run".
+// checkMannersRequired denies a heavy test or build command that has no place in line: it neither goes
+// through "manners run" nor carries a ticket that the scheduler granted.
 func checkMannersRequired(cmd shell.Command) Decision {
 	if cmd.WrappedByManners || !isHeavyCommand(cmd.Argv) || !mannersSupportsRun() {
 		return allow()
+	}
+	if cmd.Ticket != "" {
+		if isTicketID(cmd.Ticket) && ticketGranted(cmd.Ticket) {
+			return allow()
+		}
+		return deny("manners.required", "The scheduler has not granted ticket "+cmd.Ticket+". Run `manners ticket <command>`, "+
+			"and when it prints `go <id>`, run `MANNERS_TICKET=<id> <command>` within 30 seconds. "+
+			"If it prints `wait <id>`, check again with `manners ticket <id>`.")
 	}
 	fix := "Put `manners run --` right before `" + cmd.Argv[0] + "`."
 	if hint := mannersHint(cmd); hint != "" {

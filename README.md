@@ -30,11 +30,12 @@ Passing `explicit_verdict: true` (or `dcg_explicit_verdict: true`) returns `{"ve
 
 ## Heavy commands and manners run
 
-`manners.required` denies heavy test and build commands that do not go through `manners run`:
+`manners.required` denies heavy test and build commands that have no place in line. A command gets one through `manners run`, or with a ticket that the `manners` scheduler granted:
 
 ```sh
 FOO=1 vitest run                  # denied
 FOO=1 manners run -- vitest run   # allowed
+MANNERS_TICKET=t0042 vitest run   # allowed if the scheduler granted t0042
 ```
 
 It covers these runners, also when started by `npx`, `bunx`, `pnpm exec` and the like:
@@ -43,10 +44,11 @@ It covers these runners, also when started by `npx`, `bunx`, `pnpm exec` and the
 - `bun test|build`, `go test|build|vet`, `npm|pnpm|yarn test`
 - `cargo test|build|check|clippy|bench|nextest`
 
-In a compound command, each heavy command needs its own `manners run`.
+In a compound command, each heavy command needs its own `manners run` or ticket.
 
 - Detection: the rule is active only when `manners` 0.6.0 or later is on `PATH`. If `manners` is missing, older, failing or slower than 200 ms, the command is allowed. The version check runs only when a command is about to be denied; other commands start no process.
-- No bypass: no variable turns the rule off, `MANNERS_TICKET` included.
+- Tickets: use one where a sandbox keeps `manners run` from the scheduler, as in Codex. The guard asks `manners ticket --json <id>`, only for a heavy command with a ticket. A made-up, expired or waiting ticket is denied. With no scheduler running, every ticket passes. The guard does not check which command the ticket was for.
+- No bypass: no variable turns the rule off. An exported `MANNERS_TICKET` does not count: set it on the command.
 - Exempt: a sole `--version`, `-V`, `--help` or `-h` (not `-v`), `vitest list` and `playwright test --list`.
 - Not checked: package scripts such as `bun run test`.
 

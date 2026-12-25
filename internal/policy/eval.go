@@ -26,17 +26,26 @@ func deny(rule, reason string) Decision {
 
 // Evaluate checks a shell command against the compiled-in safety policy.
 func Evaluate(command string) Decision {
-	return evaluate(command, 0, false)
+	return evaluate(command, 0, slot{})
 }
 
-// evaluate checks each command of a script. wrapped means that "manners run" started the script.
-func evaluate(command string, depth int, wrapped bool) Decision {
+// slot is how a script got its place in line: "manners run" started it, or it carries a ticket.
+type slot struct {
+	wrapped bool
+	ticket  string
+}
+
+// evaluate checks each command of a script that runs in the given slot.
+func evaluate(command string, depth int, in slot) Decision {
 	if strings.TrimSpace(command) == "" {
 		return allow()
 	}
 	cmds := shell.Parse(command)
 	for _, cmd := range cmds {
-		cmd.WrappedByManners = cmd.WrappedByManners || wrapped
+		cmd.WrappedByManners = cmd.WrappedByManners || in.wrapped
+		if cmd.Ticket == "" {
+			cmd.Ticket = in.ticket
+		}
 		cmd.Partial = cmd.Partial || depth > 0 // the shell around it may set variables, and has its own quotes
 		if d := checkMannersFlag(cmd); !d.Allow {
 			return d
@@ -160,7 +169,7 @@ func checkCommand(cmd shell.Command, depth int) Decision {
 	case "fleet-guard":
 		return checkFleetGuard(args)
 	case "sh", "bash", "zsh", "dash", "ksh":
-		return checkNestedShell(args, cmd.Heredocs, depth, cmd.WrappedByManners)
+		return checkNestedShell(args, cmd.Heredocs, depth, slot{cmd.WrappedByManners, cmd.Ticket})
 	case "python", "python3":
 		return checkPython(args, cmd.Heredocs)
 	case "node", "bun", "deno":
@@ -595,7 +604,7 @@ func checkFleetGuard(args []string) Decision {
 	return allow()
 }
 
-func checkNestedShell(args, heredocs []string, depth int, wrapped bool) Decision {
+func checkNestedShell(args, heredocs []string, depth int, in slot) Decision {
 	if depth >= maxShellEvalDepth {
 		return allow()
 	}
@@ -606,7 +615,7 @@ func checkNestedShell(args, heredocs []string, depth int, wrapped bool) Decision
 		}
 		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
 			if i+1 < len(args) {
-				if d := evaluate(args[i+1], depth+1, wrapped); !d.Allow {
+				if d := evaluate(args[i+1], depth+1, in); !d.Allow {
 					return d
 				}
 			}
@@ -614,7 +623,7 @@ func checkNestedShell(args, heredocs []string, depth int, wrapped bool) Decision
 		}
 	}
 	for _, body := range heredocs {
-		if d := evaluate(body, depth+1, wrapped); !d.Allow {
+		if d := evaluate(body, depth+1, in); !d.Allow {
 			return d
 		}
 	}
